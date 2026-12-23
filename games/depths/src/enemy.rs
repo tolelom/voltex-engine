@@ -46,84 +46,100 @@ pub fn enemy_ai_system(world: &mut World, map: &LevelMap, dt: f32, repath: bool)
         match kind {
             EnemyKind::Chaser => {
                 if repath {
-                    // set_target: 캐시된 path/reached를 무효화해 실제 재경로.
-                    // (target 필드 직접 대입은 path를 안 비워 재경로가 안 됨)
-                    if let Some(a) = world.get_mut::<NavAgent>(e) {
-                        a.set_target(p_pos);
-                    }
+                    chase(world, e, p_pos);
                 }
             }
             EnemyKind::Shooter => {
-                let dist = (p_pos - pos).length();
-                let sees = map.los_clear(pos, p_pos);
-                if sees && dist <= SHOOTER_RANGE {
-                    if let Some(a) = world.get_mut::<NavAgent>(e) {
-                        a.clear_target();
-                    }
-                    let fire = world
-                        .get_mut::<Enemy>(e)
-                        .map(|en| en.shoot.tick(dt).just_finished())
-                        .unwrap_or(false);
-                    if fire && dist > SHOOTER_DEAD_ZONE {
-                        shots.push((pos, p_pos - pos));
-                    }
-                } else {
-                    if let Some(en) = world.get_mut::<Enemy>(e) {
-                        en.shoot.tick(dt);
-                    }
-                    if repath {
-                        if let Some(a) = world.get_mut::<NavAgent>(e) {
-                            a.set_target(p_pos);
-                        }
-                    }
+                if shooter_fires(world, map, e, pos, p_pos, dt, repath) {
+                    shots.push((pos, p_pos - pos));
                 }
             }
             EnemyKind::Boss => {
-                let (fire, dash) = world
-                    .get_mut::<Enemy>(e)
-                    .map(|en| {
-                        let f = en.shoot.tick(dt).just_finished();
-                        let d = en.boss_dash_next;
-                        if f {
-                            en.boss_dash_next = !en.boss_dash_next;
-                        }
-                        (f, d)
-                    })
-                    .unwrap_or((false, false));
-                if fire {
-                    if dash {
-                        let dir = (p_pos - pos).normalize_or_zero();
-                        if let Some(v) = world.get_mut::<Velocity>(e) {
-                            v.0 = dir * 12.0;
-                        }
-                    } else {
-                        rings.push(pos);
-                    }
+                match next_boss_attack(world, e, dt) {
+                    Some(BossAttack::Dash) => dash(world, e, p_pos - pos),
+                    Some(BossAttack::Ring) => rings.push(pos),
+                    None => {}
                 }
                 if repath {
-                    if let Some(a) = world.get_mut::<NavAgent>(e) {
-                        a.set_target(p_pos);
-                    }
+                    chase(world, e, p_pos);
                 }
             }
         }
     }
     for (from, dir) in shots {
-        spawn_projectile(world, Vec3::new(from.x, 0.6, from.z), dir, Team::Enemy, 1, 8.0);
+        spawn_projectile(world, muzzle(from), dir, Team::Enemy, 1, 8.0);
     }
-    for c in rings {
-        for i in 0..12 {
-            let a = i as f32 / 12.0 * std::f32::consts::TAU;
-            spawn_projectile(
-                world,
-                Vec3::new(c.x, 0.6, c.z),
-                Vec3::new(a.cos(), 0.0, a.sin()),
-                Team::Enemy,
-                1,
-                7.0,
-            );
+    for center in rings {
+        spawn_ring(world, center);
+    }
+}
+
+/// set_target은 캐시된 path/reached를 무효화해 실제로 다시 찾는다.
+/// target 필드에 직접 넣으면 path가 비워지지 않아 경로가 그대로다.
+fn chase(world: &mut World, enemy: Entity, target: Vec3) {
+    if let Some(agent) = world.get_mut::<NavAgent>(enemy) {
+        agent.set_target(target);
+    }
+}
+
+/// 보이고 사거리 안이면 멈춰서 쏘고, 아니면 쫓는다. 이번 프레임에 쏘면 true.
+fn shooter_fires(
+    world: &mut World,
+    map: &LevelMap,
+    enemy: Entity,
+    pos: Vec3,
+    target: Vec3,
+    dt: f32,
+    repath: bool,
+) -> bool {
+    let distance = (target - pos).length();
+    let in_range = map.los_clear(pos, target) && distance <= SHOOTER_RANGE;
+    let ready = world
+        .get_mut::<Enemy>(enemy)
+        .is_some_and(|en| en.shoot.tick(dt).just_finished());
+
+    if in_range {
+        if let Some(agent) = world.get_mut::<NavAgent>(enemy) {
+            agent.clear_target();
         }
+    } else if repath {
+        chase(world, enemy, target);
     }
+    in_range && ready && distance > SHOOTER_DEAD_ZONE
+}
+
+enum BossAttack {
+    Dash,
+    Ring,
+}
+
+/// 공격 쿨다운이 찰 때마다 돌진과 원형 탄을 번갈아 고른다.
+fn next_boss_attack(world: &mut World, boss: Entity, dt: f32) -> Option<BossAttack> {
+    let en = world.get_mut::<Enemy>(boss)?;
+    if !en.shoot.tick(dt).just_finished() {
+        return None;
+    }
+    let attack = if en.boss_dash_next { BossAttack::Dash } else { BossAttack::Ring };
+    en.boss_dash_next = !en.boss_dash_next;
+    Some(attack)
+}
+
+fn dash(world: &mut World, boss: Entity, direction: Vec3) {
+    if let Some(velocity) = world.get_mut::<Velocity>(boss) {
+        velocity.0 = direction.normalize_or_zero() * 12.0;
+    }
+}
+
+fn spawn_ring(world: &mut World, center: Vec3) {
+    for i in 0..12 {
+        let angle = i as f32 / 12.0 * std::f32::consts::TAU;
+        let direction = Vec3::new(angle.cos(), 0.0, angle.sin());
+        spawn_projectile(world, muzzle(center), direction, Team::Enemy, 1, 7.0);
+    }
+}
+
+fn muzzle(pos: Vec3) -> Vec3 {
+    Vec3::new(pos.x, 0.6, pos.z)
 }
 
 /// Velocity를 가진 모든 Enemy를 적분 — 현재는 보스 dash만 0이 아니지만, 넉백 등 다른 시스템이 Velocity를 쓰면 그대로 적용됨.

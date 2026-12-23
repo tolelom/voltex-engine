@@ -106,111 +106,122 @@ fn read_f32_le(data: &[u8], offset: usize) -> crate::Result<f32> {
 ///
 /// Unknown chunks (LIST, fact, ...) are skipped with RIFF word padding.
 pub fn parse_wav(data: &[u8]) -> crate::Result<AudioClip> {
+    check_riff_header(data)?;
+    let format = read_format(data)?;
+    let samples = read_samples(data, format.encoding)?;
+    Ok(AudioClip::new(samples, format.sample_rate, format.channels))
+}
+
+fn check_riff_header(data: &[u8]) -> crate::Result<()> {
     // Minimum viable WAV: RIFF(4) + size(4) + WAVE(4) = 12 bytes
     if data.len() < 12 {
         return Err("WAV data too short".into());
     }
-
-    // RIFF header
     if &data[0..4] != b"RIFF" {
         return Err("Missing RIFF header".into());
     }
     if &data[8..12] != b"WAVE" {
         return Err("Missing WAVE format identifier".into());
     }
+    Ok(())
+}
 
-    // --- fmt chunk (search from byte 12) ---
-    let (fmt_offset, fmt_size) =
+struct WavFormat {
+    encoding: SampleEncoding,
+    channels: u16,
+    sample_rate: u32,
+}
+
+#[derive(Clone, Copy)]
+enum SampleEncoding {
+    Pcm8,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+    Float32,
+}
+
+fn read_format(data: &[u8]) -> crate::Result<WavFormat> {
+    let (offset, size) =
         find_chunk(data, b"fmt ", 12).ok_or_else(|| crate::AudioError::from("Missing fmt chunk"))?;
-
-    if fmt_size < 16 {
-        return Err(format!("fmt chunk too small: {}", fmt_size).into());
+    if size < 16 {
+        return Err(format!("fmt chunk too small: {}", size).into());
     }
 
-    let mut format_tag = read_u16_le(data, fmt_offset)?;
-    let channels = read_u16_le(data, fmt_offset + 2)?;
+    let mut format_tag = read_u16_le(data, offset)?;
+    let channels = read_u16_le(data, offset + 2)?;
     if channels != 1 && channels != 2 {
         return Err(format!("Unsupported channel count: {}", channels).into());
     }
-
-    let sample_rate = read_u32_le(data, fmt_offset + 4)?;
-    // byte_rate = fmt_offset + 8  (skip)
-    // block_align = fmt_offset + 12 (skip)
-    let bits_per_sample = read_u16_le(data, fmt_offset + 14)?;
+    let sample_rate = read_u32_le(data, offset + 4)?;
+    let bits_per_sample = read_u16_le(data, offset + 14)?;
 
     // WAVE_FORMAT_EXTENSIBLE: the real format is the first two bytes of the
     // SubFormat GUID (after cbSize, wValidBitsPerSample, dwChannelMask).
     // Audacity and most DAWs write 24-bit / multichannel audio this way.
     if format_tag == 0xFFFE {
-        if fmt_size < 40 {
-            return Err(format!("EXTENSIBLE fmt chunk too small: {}", fmt_size).into());
+        if size < 40 {
+            return Err(format!("EXTENSIBLE fmt chunk too small: {}", size).into());
         }
-        format_tag = read_u16_le(data, fmt_offset + 24)?;
+        format_tag = read_u16_le(data, offset + 24)?;
     }
 
-    // Validate format_tag + bits_per_sample combination
-    let bytes_per_sample = match (format_tag, bits_per_sample) {
-        (1, 8) => 1,    // PCM 8-bit (unsigned)
-        (1, 16) => 2,   // PCM 16-bit
-        (1, 24) => 3,   // PCM 24-bit
-        (1, 32) => 4,   // PCM 32-bit
-        (3, 32) => 4,   // IEEE float 32-bit
-        (1, bps) => return Err(format!("Unsupported PCM bits per sample: {}", bps).into()),
-        (3, bps) => return Err(format!("Unsupported float bits per sample: {} (only 32-bit supported)", bps).into()),
-        (tag, _) => return Err(format!("Unsupported WAV format tag: {} (only PCM=1 and IEEE_FLOAT=3 are supported)", tag).into()),
-    };
+    let encoding = SampleEncoding::from_header(format_tag, bits_per_sample)?;
+    Ok(WavFormat { encoding, channels, sample_rate })
+}
 
-    // --- data chunk ---
-    let (data_offset, data_size) =
+impl SampleEncoding {
+    fn from_header(format_tag: u16, bits_per_sample: u16) -> crate::Result<Self> {
+        match (format_tag, bits_per_sample) {
+            (1, 8) => Ok(Self::Pcm8),
+            (1, 16) => Ok(Self::Pcm16),
+            (1, 24) => Ok(Self::Pcm24),
+            (1, 32) => Ok(Self::Pcm32),
+            (3, 32) => Ok(Self::Float32),
+            (1, bps) => Err(format!("Unsupported PCM bits per sample: {}", bps).into()),
+            (3, bps) => Err(format!("Unsupported float bits per sample: {} (only 32-bit supported)", bps).into()),
+            (tag, _) => Err(format!("Unsupported WAV format tag: {} (only PCM=1 and IEEE_FLOAT=3 are supported)", tag).into()),
+        }
+    }
+
+    fn byte_count(self) -> usize {
+        match self {
+            Self::Pcm8 => 1,
+            Self::Pcm16 => 2,
+            Self::Pcm24 => 3,
+            Self::Pcm32 | Self::Float32 => 4,
+        }
+    }
+
+    /// Read one sample as f32 in [-1.0, 1.0].
+    fn read(self, data: &[u8], offset: usize) -> crate::Result<f32> {
+        Ok(match self {
+            // 8-bit PCM is unsigned, centred on 128.
+            Self::Pcm8 => {
+                let raw = *data
+                    .get(offset)
+                    .ok_or_else(|| crate::AudioError::from("Unexpected end of 8-bit data"))?;
+                (raw as f32 - 128.0) / 128.0
+            }
+            Self::Pcm16 => read_i16_le(data, offset)? as f32 / 32768.0,
+            Self::Pcm24 => read_i24_le(data, offset)? as f32 / 8388608.0,
+            Self::Pcm32 => read_u32_le(data, offset)? as i32 as f32 / 2_147_483_648.0,
+            Self::Float32 => read_f32_le(data, offset)?,
+        })
+    }
+}
+
+fn read_samples(data: &[u8], encoding: SampleEncoding) -> crate::Result<Vec<f32>> {
+    let (offset, size) =
         find_chunk(data, b"data", 12).ok_or_else(|| crate::AudioError::from("Missing data chunk"))?;
-
-    let data_end = data_offset + data_size as usize;
-    if data_end > data.len() {
+    if offset + size as usize > data.len() {
         return Err("data chunk extends beyond end of file".into());
     }
 
-    let sample_count = data_size as usize / bytes_per_sample;
-    let mut samples = Vec::with_capacity(sample_count);
-
-    match (format_tag, bits_per_sample) {
-        (1, 8) => {
-            // 8-bit PCM is unsigned, centred on 128.
-            for i in 0..sample_count {
-                let raw = *data
-                    .get(data_offset + i)
-                    .ok_or_else(|| crate::AudioError::from("Unexpected end of 8-bit data"))?;
-                samples.push((raw as f32 - 128.0) / 128.0);
-            }
-        }
-        (1, 16) => {
-            for i in 0..sample_count {
-                let raw = read_i16_le(data, data_offset + i * 2)?;
-                samples.push(raw as f32 / 32768.0);
-            }
-        }
-        (1, 24) => {
-            for i in 0..sample_count {
-                let raw = read_i24_le(data, data_offset + i * 3)?;
-                // 24-bit range: [-8388608, 8388607]
-                samples.push(raw as f32 / 8388608.0);
-            }
-        }
-        (1, 32) => {
-            for i in 0..sample_count {
-                let raw = read_u32_le(data, data_offset + i * 4)? as i32;
-                samples.push(raw as f32 / 2_147_483_648.0);
-            }
-        }
-        (3, 32) => {
-            for i in 0..sample_count {
-                let raw = read_f32_le(data, data_offset + i * 4)?;
-                samples.push(raw);
-            }
-        }
-        _ => unreachable!(),
-    }
-
-    Ok(AudioClip::new(samples, sample_rate, channels))
+    let sample_count = size as usize / encoding.byte_count();
+    (0..sample_count)
+        .map(|i| encoding.read(data, offset + i * encoding.byte_count()))
+        .collect()
 }
 
 /// Generate a minimal PCM 16-bit mono WAV file from f32 samples.

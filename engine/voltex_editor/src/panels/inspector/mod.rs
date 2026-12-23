@@ -233,45 +233,77 @@ pub fn inspector_panel(
 
     ui.text(&format!("Entity id={} gen={}", entity.id, entity.generation));
 
-    // ── Transform (sliders, dispatched as SetTransform on change) ──
-    if let Some(t) = session.world.get::<Transform>(entity) {
-        let (px, py, pz) = (t.position.x, t.position.y, t.position.z);
-        // Use the Euler buffer for rotation sliders — see InspectorState
-        // docs for why we don't extract from the quat every frame.
-        let (rx, ry, rz) = (state.euler.x, state.euler.y, state.euler.z);
-        let (sx, sy, sz) = (t.scale.x, t.scale.y, t.scale.z);
+    transform_section(ui, session, state, entity);
+    tag_section(ui, session, state, entity, x, w);
+    parent_section(ui, session, entity);
+    let attached = attached_component_names(session, entity);
+    components_section(ui, session, entity, &attached);
+    add_component_section(ui, session, entity, &attached);
 
-        ui.text("-- Transform --");
-        let new_px = ui.slider("Pos X", px, -50.0, 50.0);
-        let new_py = ui.slider("Pos Y", py, -50.0, 50.0);
-        let new_pz = ui.slider("Pos Z", pz, -50.0, 50.0);
-        let new_rx = ui.slider("Rot X", rx, -3.15, 3.15);
-        let new_ry = ui.slider("Rot Y", ry, -3.15, 3.15);
-        let new_rz = ui.slider("Rot Z", rz, -3.15, 3.15);
-        let new_sx = ui.slider("Scl X", sx, 0.01, 10.0);
-        let new_sy = ui.slider("Scl Y", sy, 0.01, 10.0);
-        let new_sz = ui.slider("Scl Z", sz, 0.01, 10.0);
-
-        let moved = changed(px, new_px) || changed(py, new_py) || changed(pz, new_pz);
-        let rotated = changed(rx, new_rx) || changed(ry, new_ry) || changed(rz, new_rz);
-        let scaled = changed(sx, new_sx) || changed(sy, new_sy) || changed(sz, new_sz);
-        if moved || rotated || scaled {
-            let new_euler = Vec3::new(new_rx, new_ry, new_rz);
-            let new_quat = Quat::from_euler_yxz(new_euler);
-            // Update the proxy in lockstep so sync_from doesn't re-extract
-            // immediately and undo the slider change.
-            state.euler = new_euler;
-            state.last_quat = new_quat;
-            let _ = session.dispatch(EditorCommand::SetTransform {
-                entity,
-                position: Vec3::new(new_px, new_py, new_pz),
-                rotation: new_quat,
-                scale: Vec3::new(new_sx, new_sy, new_sz),
-            });
-        }
+    if ui.button("Despawn") {
+        let _ = session.dispatch(EditorCommand::Despawn { entity });
+        session.selected = None;
     }
 
-    // ── Tag (text input, dispatched as SetTag on commit) ──
+    ui.end_panel();
+    let _ = h; // reserved for future scroll/clip
+}
+
+/// Sliders, dispatched as SetTransform on change.
+fn transform_section(
+    ui: &mut UiContext,
+    session: &mut EditorSession,
+    state: &mut InspectorState,
+    entity: Entity,
+) {
+    let Some(t) = session.world.get::<Transform>(entity) else {
+        return;
+    };
+    let (px, py, pz) = (t.position.x, t.position.y, t.position.z);
+    // Use the Euler buffer for rotation sliders — see InspectorState
+    // docs for why we don't extract from the quat every frame.
+    let (rx, ry, rz) = (state.euler.x, state.euler.y, state.euler.z);
+    let (sx, sy, sz) = (t.scale.x, t.scale.y, t.scale.z);
+
+    ui.text("-- Transform --");
+    let new_px = ui.slider("Pos X", px, -50.0, 50.0);
+    let new_py = ui.slider("Pos Y", py, -50.0, 50.0);
+    let new_pz = ui.slider("Pos Z", pz, -50.0, 50.0);
+    let new_rx = ui.slider("Rot X", rx, -3.15, 3.15);
+    let new_ry = ui.slider("Rot Y", ry, -3.15, 3.15);
+    let new_rz = ui.slider("Rot Z", rz, -3.15, 3.15);
+    let new_sx = ui.slider("Scl X", sx, 0.01, 10.0);
+    let new_sy = ui.slider("Scl Y", sy, 0.01, 10.0);
+    let new_sz = ui.slider("Scl Z", sz, 0.01, 10.0);
+
+    let moved = changed(px, new_px) || changed(py, new_py) || changed(pz, new_pz);
+    let rotated = changed(rx, new_rx) || changed(ry, new_ry) || changed(rz, new_rz);
+    let scaled = changed(sx, new_sx) || changed(sy, new_sy) || changed(sz, new_sz);
+    if moved || rotated || scaled {
+        let new_euler = Vec3::new(new_rx, new_ry, new_rz);
+        let new_quat = Quat::from_euler_yxz(new_euler);
+        // Update the proxy in lockstep so sync_from doesn't re-extract
+        // immediately and undo the slider change.
+        state.euler = new_euler;
+        state.last_quat = new_quat;
+        let _ = session.dispatch(EditorCommand::SetTransform {
+            entity,
+            position: Vec3::new(new_px, new_py, new_pz),
+            rotation: new_quat,
+            scale: Vec3::new(new_sx, new_sy, new_sz),
+        });
+    }
+}
+
+/// Text input, dispatched as SetTag on commit.
+fn tag_section(
+    ui: &mut UiContext,
+    session: &mut EditorSession,
+    state: &mut InspectorState,
+    entity: Entity,
+    x: f32,
+    w: f32,
+) {
     ui.text("-- Tag --");
     let tag_input_y = ui.layout.cursor_y;
     let tag_input_x = x + ui.layout.padding;
@@ -286,21 +318,28 @@ pub fn inspector_panel(
         });
     }
     ui.layout.advance_line();
+}
 
-    // ── Parent (read-only display) ──
+/// Read-only display.
+fn parent_section(ui: &mut UiContext, session: &EditorSession, entity: Entity) {
     if let Some(parent) = session.world.get::<voltex_ecs::hierarchy::Parent>(entity) {
         let parent_text = format!("Parent: Entity({})", parent.0.id);
         ui.text(&parent_text);
     }
+}
 
-    // ── Components (attached, with remove buttons) ────────────────────
-    // One `- name` button per registered component on this entity.
-    // RemoveComponent is fully undoable (the session captures prior bytes).
-    // `register_raw` entries have a no-op remove — the dispatch still
-    // succeeds (same "absent → no-op Ok" contract as the command itself).
-    let attached = attached_component_names(session, entity);
+/// One `- name` button per registered component on this entity.
+/// RemoveComponent is fully undoable (the session captures prior bytes).
+/// `register_raw` entries have a no-op remove — the dispatch still
+/// succeeds (same "absent → no-op Ok" contract as the command itself).
+fn components_section(
+    ui: &mut UiContext,
+    session: &mut EditorSession,
+    entity: Entity,
+    attached: &[String],
+) {
     ui.text("-- Components --");
-    for name in &attached {
+    for name in attached {
         // Resolve the read-only summary before the button: a remove click
         // mutates the world mid-loop and the value would be gone.
         let summary = component_value_summary(session, entity, name);
@@ -319,11 +358,17 @@ pub fn inspector_panel(
             ui.text(&format!("  {}", summary));
         }
     }
+}
 
-    // ── Add Component buttons (E3) ────────────────────────────────────
-    // One button per built-in registered component not already attached.
-    // AddComponent dispatches with the component's default_bytes —
-    // deserialize handles overwriting, so a stale click stays idempotent.
+/// One button per built-in registered component not already attached.
+/// AddComponent dispatches with the component's default_bytes —
+/// deserialize handles overwriting, so a stale click stays idempotent.
+fn add_component_section(
+    ui: &mut UiContext,
+    session: &mut EditorSession,
+    entity: Entity,
+    attached: &[String],
+) {
     ui.text("-- Add Component --");
     for spec in &ADD_COMPONENT_BUTTONS {
         if attached.iter().any(|n| n == spec.name) {
@@ -341,14 +386,6 @@ pub fn inspector_panel(
             }
         }
     }
-
-    if ui.button("Despawn") {
-        let _ = session.dispatch(EditorCommand::Despawn { entity });
-        session.selected = None;
-    }
-
-    ui.end_panel();
-    let _ = h; // reserved for future scroll/clip
 }
 
 #[cfg(test)]
