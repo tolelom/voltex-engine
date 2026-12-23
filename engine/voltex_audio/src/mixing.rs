@@ -121,103 +121,28 @@ pub fn mix_buffer(
     listener: &Listener,
     mixer: &MixerState,
 ) {
-    let OutputFormat { sample_rate: device_sample_rate, channels: device_channels, frames } = format;
-
-    // Ensure output buffer is sized correctly and zeroed.
-    let output_len = frames * device_channels as usize;
     output.clear();
-    output.resize(output_len, 0.0);
+    output.resize(format.frames * format.channels as usize, 0.0);
 
     let mut finished = Vec::new();
-
     for (sound_idx, sound) in playing.iter_mut().enumerate() {
         // A `PlayingSound` may outlive the clip slice it was created against
-        // (e.g. assets reloaded, list shrunk). Skip rather than panic on an
-        // out-of-range `clip_index`, and treat the sound as finished so the
-        // mixer drops it on the next pass.
+        // (e.g. assets reloaded, list shrunk). Drop the sound rather than panic
+        // on an out-of-range `clip_index`.
         let Some(clip) = clips.get(sound.clip_index) else {
             finished.push(sound_idx);
             continue;
         };
-
-        // Apply group and master volume multiplier.
-        let group_vol = mixer.effective_volume(sound.group);
-        let base_volume = sound.volume * group_vol;
-
-        // Compute per-channel effective volumes based on spatial params.
-        let (vol_left, vol_right) = if let Some(ref spatial) = sound.spatial {
-            let (atten, left_gain, right_gain) = compute_spatial_gains(listener, spatial);
-            (base_volume * atten * left_gain, base_volume * atten * right_gain)
-        } else {
-            (base_volume, base_volume)
-        };
         // A NaN/inf volume or position would poison every other sound in the
         // shared buffer — leave this one out of the mix instead.
-        if !vol_left.is_finite() || !vol_right.is_finite() {
+        let Some(gains) = channel_gains(sound, listener, mixer) else {
             continue;
-        }
-
-        // Compute integer rate ratio for naive resampling.
-        // For same-rate clips ratio == 1, so we read every frame.
-        let rate_ratio = if device_sample_rate > 0 {
-            clip.sample_rate as f64 / device_sample_rate as f64
-        } else {
-            1.0
         };
 
-        for frame_out in 0..frames {
-            // Map the output frame index to a clip frame index.
-            let clip_frame = sound.position + (frame_out as f64 * rate_ratio) as usize;
-
-            if clip_frame >= clip.frame_count() {
-                // Sound exhausted within this render block.
-                if sound.looping {
-                    // We'll reset after the loop; for now just stop filling.
-                }
-                break;
-            }
-
-            // Fetch sample(s) from clip frame.
-            let out_base = frame_out * device_channels as usize;
-
-            if device_channels == 2 {
-                let (left, right) = if clip.channels == 1 {
-                    // Mono -> stereo: apply per-channel volumes
-                    let raw = clip.samples[clip_frame];
-                    (raw * vol_left, raw * vol_right)
-                } else {
-                    // Stereo clip
-                    let l = clip.samples[clip_frame * 2] * vol_left;
-                    let r = clip.samples[clip_frame * 2 + 1] * vol_right;
-                    (l, r)
-                };
-                output[out_base] += left;
-                output[out_base + 1] += right;
-            } else {
-                // Mono output: average left and right volumes
-                let vol_mono = (vol_left + vol_right) * 0.5;
-                let s = if clip.channels == 1 {
-                    clip.samples[clip_frame] * vol_mono
-                } else {
-                    // Mix stereo clip to mono
-                    (clip.samples[clip_frame * 2] + clip.samples[clip_frame * 2 + 1])
-                        * 0.5
-                        * vol_mono
-                };
-                output[out_base] += s;
-            }
-        }
-
-        // Advance position by the number of clip frames consumed this block.
-        let frames_consumed = (frames as f64 * rate_ratio) as usize;
-        sound.position += frames_consumed;
-
-        if sound.position >= clip.frame_count() {
-            if sound.looping {
-                sound.position = 0;
-            } else {
-                finished.push(sound_idx);
-            }
+        let rate_ratio = clip_frames_per_output_frame(clip, format.sample_rate);
+        add_sound(output, sound, clip, gains, format.channels, rate_ratio);
+        if advance(sound, clip, format.frames, rate_ratio) == Playback::Finished {
+            finished.push(sound_idx);
         }
     }
 
@@ -225,10 +150,95 @@ pub fn mix_buffer(
     for &idx in finished.iter().rev() {
         playing.remove(idx);
     }
+    limit(output);
+}
 
-    // Clamp output to [-1.0, 1.0]. `clamp` passes NaN through, so non-finite
-    // samples are zeroed explicitly — the device must never see them.
-    for sample in output.iter_mut() {
+#[derive(Clone, Copy)]
+struct ChannelGains {
+    left: f32,
+    right: f32,
+}
+
+/// Group, master and spatial volume per channel, or `None` if not finite.
+fn channel_gains(sound: &PlayingSound, listener: &Listener, mixer: &MixerState) -> Option<ChannelGains> {
+    let base = sound.volume * mixer.effective_volume(sound.group);
+    let gains = match &sound.spatial {
+        Some(spatial) => {
+            let (attenuation, left, right) = compute_spatial_gains(listener, spatial);
+            ChannelGains { left: base * attenuation * left, right: base * attenuation * right }
+        }
+        None => ChannelGains { left: base, right: base },
+    };
+    (gains.left.is_finite() && gains.right.is_finite()).then_some(gains)
+}
+
+/// Rate ratio for naive resampling: 1.0 reads every clip frame.
+fn clip_frames_per_output_frame(clip: &AudioClip, device_sample_rate: u32) -> f64 {
+    if device_sample_rate > 0 {
+        clip.sample_rate as f64 / device_sample_rate as f64
+    } else {
+        1.0
+    }
+}
+
+/// Add the sound to each output frame until the clip runs out.
+fn add_sound(
+    output: &mut [f32],
+    sound: &PlayingSound,
+    clip: &AudioClip,
+    gains: ChannelGains,
+    device_channels: u16,
+    rate_ratio: f64,
+) {
+    for (frame_out, out) in output.chunks_exact_mut(device_channels as usize).enumerate() {
+        let clip_frame = sound.position + (frame_out as f64 * rate_ratio) as usize;
+        if clip_frame >= clip.frame_count() {
+            break;
+        }
+        let (left, right) = stereo_frame(clip, clip_frame);
+        if device_channels == 2 {
+            out[0] += left * gains.left;
+            out[1] += right * gains.right;
+        } else {
+            let gain = (gains.left + gains.right) * 0.5;
+            let sample = if clip.channels == 1 { left } else { (left + right) * 0.5 };
+            out[0] += sample * gain;
+        }
+    }
+}
+
+/// The clip frame as (left, right); a mono clip plays the same sample on both.
+fn stereo_frame(clip: &AudioClip, frame: usize) -> (f32, f32) {
+    if clip.channels == 1 {
+        (clip.samples[frame], clip.samples[frame])
+    } else {
+        (clip.samples[frame * 2], clip.samples[frame * 2 + 1])
+    }
+}
+
+#[derive(PartialEq)]
+enum Playback {
+    Continues,
+    Finished,
+}
+
+/// Move past the clip frames this block consumed. Looping sounds restart.
+fn advance(sound: &mut PlayingSound, clip: &AudioClip, frames: usize, rate_ratio: f64) -> Playback {
+    sound.position += (frames as f64 * rate_ratio) as usize;
+    if sound.position < clip.frame_count() {
+        return Playback::Continues;
+    }
+    if !sound.looping {
+        return Playback::Finished;
+    }
+    sound.position = 0;
+    Playback::Continues
+}
+
+/// Clamp output to [-1.0, 1.0]. `clamp` passes NaN through, so non-finite
+/// samples are zeroed explicitly — the device must never see them.
+fn limit(output: &mut [f32]) {
+    for sample in output {
         *sample = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
     }
 }

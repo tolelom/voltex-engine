@@ -14,6 +14,12 @@ recent on top. v0.x entries are organised by Cycle (see
 
 ### Refactor
 
+- **가독성 정리 4차 (동작 변화 없음)**: 테스트가 받쳐 주는 100줄 넘는 함수 다섯 개를 단계로 나눴다.
+  - 오디오 `mix_buffer`: 채널별 음량, 소리 더하기, 재생 위치 옮기기, 출력 제한
+  - 오디오 `parse_wav`: 헤더 확인, 형식 읽기, 샘플 읽기. 샘플 형식마다 다른 값은 `SampleEncoding`이 가진다
+  - 이미지 `parse_bmp`: `BmpHeader::parse`, 행 크기 검사, RGBA 변환
+  - 에디터 `inspector_panel`: Transform, Tag, Parent, Components, Add Component 구획
+  - `depths` `enemy_ai_system`: 사수의 발사 판정, 보스의 공격 선택과 돌진, 원형 탄
 - **가독성 정리 3차 (동작 변화 없음)**: 인자가 많아 `#[allow(clippy::too_many_arguments)]`로 경고를 끄던 함수와
   100줄 넘는 함수를 정리했다.
   - **인자를 의미 있는 타입으로 묶음**: 렌더러 컴퓨트 패스 9개 `dispatch` → `encode(&mut ComputeContext, …, ScreenOutput, …)`,
