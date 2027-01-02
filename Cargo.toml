@@ -43,6 +43,8 @@ members = [
     "examples/triangle",
     "examples/tutorial_minigame",
 ]
+# cargo-fuzz는 nightly가 필요해 따로 빌드한다
+exclude = ["fuzz"]
 
 [workspace.package]
 # Shared metadata for every workspace crate. Each crate's Cargo.toml

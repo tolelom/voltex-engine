@@ -6,6 +6,7 @@
 /.superpowers
 /.claude/
 /fuzz/target
+/fuzz/Cargo.lock
 /fuzz/corpus
 /fuzz/artifacts
 /fuzz/coverage

@@ -3,6 +3,6 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(text) = std::str::from_utf8(data) {
-        let _ = voltex_image::parse_obj(text);
+        let _ = voltex_image::obj::parse_obj(text);
     }
 });
