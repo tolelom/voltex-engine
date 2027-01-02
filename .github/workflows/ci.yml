@@ -48,6 +48,10 @@ jobs:
         run: cargo test --workspace --lib --tests
       - name: cargo test -p voltex_cli
         run: cargo test -p voltex_cli
+      # fuzz/는 워크스페이스 밖이라 위 단계들이 보지 않는다.
+      - name: cargo check (fuzz)
+        if: runner.os == 'Linux'
+        run: cargo check --manifest-path fuzz/Cargo.toml
 
   deny:
     name: cargo-deny (${{ matrix.checks }})
